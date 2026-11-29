@@ -150,6 +150,54 @@ def _first_activity_signals(text, search_text=None, context_query=None):
     return direct, topic, context_dependent
 
 
+# The shape of a request to IMITATE a person — 「Xが言いそうなこと
+# 言って」「Xっぽく言って」「Xの物真似して」. Until v1.44.0 these
+# rode the ordinary person bundle: the only speech sample delivered
+# was the overview, whose selection is the person's LONGEST post per
+# channel/time octile — for a person whose voice is short banter,
+# that sample is pasted link-quotes, not their voice at all. Left
+# with no usable voice material, the model described the person's
+# style from the transcript window's latest message and offered a
+# word-swapped variant of it as the imitation (the 2026-11-27 18:19
+# incident: hayate_dev's 「鈴木設備 vs 鈴木工業」, posted one
+# minute earlier, came back as 「鈴木建設 vs 鈴木土木」). Imitation
+# requests get a dedicated style sample instead (see
+# _person_style_sample): the person's typical messages, stratified
+# across their whole active span.
+_IMITATION_REQUEST = re.compile(
+    r"言いそう"
+    r"|物真似|モノマネ|ものまね"
+    r"|真似(?:して|しろ|せよ|てみて|て)"
+    r"|っぽ(?:いこと|いセリフ|い台詞|い一言|く).{0,6}"
+    r"(?:言って|いって|言え|話して|喋って)"
+    r"|みたいに(?:言って|いって|話して|喋って)"
+)
+
+
+def _imitation_signals(text, search_text=None, context_query=None):
+    """Detection signals for the person style sample, mirroring
+    _github_signals: direct when the latest message itself asks for
+    an imitation; topic when the conversation carries the shape and
+    the latest message is context-dependent — the incident's second
+    turn (「同じことを繰り返すんじゃなくて」), a complaint that
+    names nobody and asks for nothing, whose imitation topic lives
+    only in the exchange it continues (carried by the rewritten and
+    context queries). Returns (direct, topic)."""
+    body = (text or "").strip()
+    direct = bool(_IMITATION_REQUEST.search(text or ""))
+    context_dependent = bool(
+        needs_rewrite(text) or _SELF.search(text or "") or len(body) <= 8
+    )
+    topic = direct or (
+        context_dependent
+        and bool(
+            _IMITATION_REQUEST.search(search_text or "")
+            or _IMITATION_REQUEST.search(context_query or "")
+        )
+    )
+    return direct, topic
+
+
 def _github_signals(text, search_text=None, context_query=None):
     """Detection signals for the deterministic GitHub block.
 
@@ -962,6 +1010,138 @@ def _resolved_role_names(store, row):
     return resolved
 
 
+# --- person style sample (imitation material, v1.44.0) ----------------
+#
+# The overview sample cannot carry an imitation: its selection is the
+# person's LONGEST post per channel/time octile, which for a person
+# whose voice is short banter returns pasted link-quotes — somebody
+# else's words at somebody else's length. The style sample is built
+# for the opposite purpose: the person's TYPICAL messages (near their
+# own median length), drawn from every period of their archive span
+# in equal-count time buckets, plus the mechanical shape of their
+# output (median length, short-message share) so the model can
+# synthesize a voice instead of tracing whichever single message the
+# transcript window happens to end on.
+STYLE_SAMPLE_MIN_MESSAGES = 8
+STYLE_SAMPLE_MIN_DATES = 2
+STYLE_SAMPLE_BUCKETS = 5
+STYLE_SAMPLE_PER_BUCKET = 4
+STYLE_SAMPLE_CHAR_LIMIT = 2400
+_STYLE_LINK_ONLY = re.compile(r"https?://\S+")
+_STYLE_MENTION_ONLY = re.compile(r"(?:<@!?\d+>\s*)+")
+_STYLE_FILE_ONLY = re.compile(r"(?:\[file\] \S+\s*)+")
+
+
+def _style_usable(text):
+    """A message that carries the person's own voice: at least a
+    couple of characters, and not a bare link, a bare mention or a
+    bare attachment placeholder (none shows how the person writes)."""
+    body = " ".join((text or "").split())
+    if len(body) < 2:
+        return None
+    if (
+        _STYLE_LINK_ONLY.fullmatch(body)
+        or _STYLE_MENTION_ONLY.fullmatch(body)
+        or _STYLE_FILE_ONLY.fullmatch(body)
+    ):
+        return None
+    return body
+
+
+def _person_style_sample(store, channel_ids, person, *, message_id=None):
+    """Style material for one resolved person, as a LogResult with
+    .sample_count / .sufficient attributes for the diagnostics.
+
+    The sample is sufficient only when the archive holds enough of
+    the person's own voice to synthesize from: at least
+    STYLE_SAMPLE_MIN_MESSAGES usable messages spanning at least
+    STYLE_SAMPLE_MIN_DATES distinct JST dates. Below that the chunk
+    says so in terms and instructs honesty — the pre-fix failure was
+    precisely a fake imitation traced from the single latest
+    message, and a thin archive must not be papered over the same
+    way. One scoped query by author id (texts truncated at 120
+    chars, which is also the per-sample render cap); bucketing and
+    the median are computed in memory."""
+    person = str(person)
+    with store.connect() as db:
+        where, args = store._scope(
+            channel_ids, author=(person,), exclude_message_id=message_id)
+        rows = db.execute(
+            f"SELECT m.id, m.created_at, length(m.text) AS chars, "
+            f"substr(m.text, 1, 120) AS head FROM messages m "
+            f"WHERE {where} AND m.is_bot = 0 ORDER BY m.created_at, m.id",
+            args,
+        ).fetchall()
+    usable = []
+    for row in rows:
+        body = _style_usable(row["head"])
+        if body is not None:
+            usable.append((row["created_at"], int(row["chars"]), body))
+    count = len(usable)
+    dates = set()
+    for created_at, _chars, _body in usable:
+        moment = datetime.fromisoformat(created_at)
+        dates.add(moment.astimezone(_JST).date())
+    sufficient = (
+        count >= STYLE_SAMPLE_MIN_MESSAGES
+        and len(dates) >= STYLE_SAMPLE_MIN_DATES
+    )
+    if not sufficient:
+        result = LogResult(
+            "物真似サンプル（材料不足）: この人物のアーカイブ発言のうち、"
+            f"本人の書き方が分かるものは{count}件"
+            f"（{len(dates)}日分）しかなく、時期を分散した複数サンプル"
+            "からその人らしさを合成できる材料が足りない。直近の発言を"
+            "なぞって物真似のふりをせず、材料が足りないことを正直に"
+            "伝えること。"
+        )
+        result.sample_count = count
+        result.sufficient = False
+        return result
+    lengths = sorted(chars for _at, chars, _body in usable)
+    median = lengths[len(lengths) // 2]
+    short_share = round(
+        100 * sum(1 for chars in lengths if chars <= 20) / count)
+    first = datetime.fromisoformat(usable[0][0]).astimezone(_JST)
+    last = datetime.fromisoformat(usable[-1][0]).astimezone(_JST)
+    # Equal-count time buckets across the person's whole span; from
+    # each, the messages nearest their own median length (their
+    # typical voice), id order as the deterministic tiebreak.
+    picked = []
+    for index in range(STYLE_SAMPLE_BUCKETS):
+        start = index * count // STYLE_SAMPLE_BUCKETS
+        end = (index + 1) * count // STYLE_SAMPLE_BUCKETS
+        bucket = usable[start:end]
+        bucket.sort(key=lambda item: (abs(item[1] - median), item[2]))
+        picked.extend(bucket[:STYLE_SAMPLE_PER_BUCKET])
+    picked.sort(key=lambda item: item[0])
+    lines = [
+        "物真似サンプル（実発言からの抜粋）: 以下はこの人物のアーカイブ"
+        f"発言{count}件（{first.year}年{first.month}月〜{last.year}年"
+        f"{last.month}月）から、時期を{STYLE_SAMPLE_BUCKETS}つに分け、"
+        "各時期の典型的な長さの発言を抜いた実サンプル。"
+        f"本人の文字数の中央値は{median}文字、20文字以下の短文が"
+        f"全体の{short_share}%を占める。"
+        "物真似はこの複数サンプルの癖（話題の寄り方・口調・文の長さ・"
+        "語尾）を合成して新しく作ること。単一の発言——特に会話の直近で"
+        "その人が言ったばかりの発言——のコピーや、語を差し替えただけの"
+        "なぞりは物真似ではない。サンプルの文面をそのまま答えに使わ"
+        "ないこと。"
+    ]
+    for created_at, _chars, body in picked:
+        moment = datetime.fromisoformat(created_at).astimezone(_JST)
+        lines.append(
+            f"- [{moment.year}年{moment.month}月{moment.day}日] {body[:120]}")
+    text = "\n".join(lines)
+    while len(text) > STYLE_SAMPLE_CHAR_LIMIT and len(lines) > 2:
+        lines.pop()
+        text = "\n".join(lines)
+    result = LogResult(text)
+    result.sample_count = len(lines) - 1
+    result.sufficient = True
+    return result
+
+
 # Server-wide join-date questions — 「最近入ったのは誰？」「参加が古い順に
 # 教えて」「2026年に入った人は？」 — are not about one resolved person,
 # so the per-person member-info block can never answer them; left to
@@ -1393,6 +1573,15 @@ async def pre_retrieve(log, text, *, member_wiki=None, guild_id=None, message_id
         text, search_text, context_query)
     roster_guild = guild_id or getattr(log.store, "guild_id", None)
     roster_state = {"retried": False}
+    # Imitation detection (v1.44.0): a 「Xが言いそうなこと言って」
+    # request rode the ordinary person bundle until now, whose only
+    # speech sample (the overview) is length-biased away from the
+    # person's actual voice; the topic signal follows the same
+    # direct/topic split as the GitHub block so a complaint-shaped
+    # follow-up in an imitation exchange keeps the material coming.
+    imitation_direct, imitation_topic = _imitation_signals(
+        text, search_text, context_query)
+    style_state = {"samples": 0, "sufficient": False}
 
     def resolve_grounding(*args):
         # resolve_people with this turn's seed-trust folded in, so
@@ -1574,6 +1763,23 @@ async def pre_retrieve(log, text, *, member_wiki=None, guild_id=None, message_id
             chunk = None
         if chunk is not None:
             publish("person_member_info", chunk)
+
+    def style_part(person):
+        # Style material for an imitation request: the person's
+        # typical messages across their whole archive span (see
+        # _person_style_sample), or an explicit insufficiency note
+        # when the archive holds too little of their voice. Only
+        # scheduled on imitation-topic turns for a settled person;
+        # ordinary person questions never pay for it.
+        try:
+            chunk = _person_style_sample(
+                log.store, log.channel_ids, person, message_id=message_id)
+        except (OSError, sqlite3.Error):
+            chunk = None
+        if chunk is not None:
+            style_state["samples"] = chunk.sample_count
+            style_state["sufficient"] = bool(chunk.sufficient)
+            publish("person_style", chunk)
 
     def roster_part():
         # Deterministic join-date roster for a server-wide question:
@@ -1921,6 +2127,12 @@ async def pre_retrieve(log, text, *, member_wiki=None, guild_id=None, message_id
                         # first pass built at most the text block:
                         # fetch the newly resolved person's block.
                         jobs.append(run("github", github_part, people[0]))
+                    if imitation_topic and "person_style" not in available:
+                        # Same late-grounding shape on an imitation
+                        # turn: fetch the newly resolved person's
+                        # style sample.
+                        jobs.append(run("person_style", style_part,
+                                        people[0]))
                     if _ACTIVITY_QUESTION.search(text or ""):
                         jobs.append(run("person_activity", activity_part,
                                         people[0]))
@@ -2028,6 +2240,8 @@ async def pre_retrieve(log, text, *, member_wiki=None, guild_id=None, message_id
                     fa_subject["person"] = people[0]
                     jobs.append(run("person_first_activity",
                                     first_activity_part, people[0]))
+                if imitation_topic:
+                    jobs.append(run("person_style", style_part, people[0]))
                 jobs.extend(run(part, person_part, people[0], part)
                             for part in ("overview", "server_wiki", "member_wiki"))
             elif people:
@@ -2175,7 +2389,8 @@ async def pre_retrieve(log, text, *, member_wiki=None, guild_id=None, message_id
         # the whole 6,000 chars before the person's own evidence was
         # reached, so resolved questions still answered thin (A-5/A-6).
         selection_order = (
-            "claim_check", "person_summary", "github_facts", "person_activity",
+            "claim_check", "person_summary", "person_style", "github_facts",
+            "person_activity",
             "person_first_activity", "person_member_info", "member_roster",
             "appellations", "author",
             "overview", "member_wiki", "server_wiki", "books",
@@ -2259,6 +2474,11 @@ async def pre_retrieve(log, text, *, member_wiki=None, guild_id=None, message_id
         "github_question": github_direct,
         "github_topic": github_topic,
         "github_delivered": "github_facts" in counts,
+        "imitation_question": imitation_direct,
+        "imitation_topic": imitation_topic,
+        "style_delivered": "person_style" in counts,
+        "style_samples": style_state["samples"],
+        "style_sufficient": bool(style_state["sufficient"]),
         "seed_anchor": bool(seed_anchor),
         "declared_name": bool(declared_name),
         "claim_dispute": claim_dispute,

@@ -53,6 +53,7 @@ what counts as an established appellation.
 
 import logging
 import re
+import sqlite3
 import unicodedata
 
 logger = logging.getLogger(__name__)
@@ -86,6 +87,39 @@ CREATE INDEX IF NOT EXISTS appellations_by_appellation
 # that, a string is noise, not a name.
 CALLER_MIN_COUNT = 2
 GLOBAL_MIN_COUNT = 3
+
+# Owner-confirmed appellations, registered by hand. Mining can only
+# establish a name from repeated addressed use, so a genuine name
+# that is rarely used in addressed messages never clears the
+# thresholds: 「はやて」 is hayate_dev's own name for himself (stated
+# in-channel as 「はやては @hayate_dev ね」 and confirmed by the owner on
+# 2026-11-27), yet the whole archive holds only three uses of it.
+# These entries are merged into every loaded index as rows under a
+# reserved caller id, so they stay distinguishable from mined
+# evidence, and mining — which only ever adds rows of its own to
+# the table — can never erase them. The count asserts exactly the
+# global establishment floor: enough for the name to resolve, with
+# no fabricated popularity beyond it (the caller-spread rules behind
+# /me still ask for real callers, so a registered name does not pose
+# as a server-wide habit there).
+MANUAL_CALLER_ID = "__owner_confirmed__"
+MANUAL_APPELLATIONS = {
+    "はやて": "123456789012345679",  # hayate_dev（疾風）
+}
+
+
+def manual_appellation_rows(only=None):
+    """The owner-confirmed appellations as index rows. With `only`,
+    just the ones whose normalized name is in that collection, so
+    the targeted loader stays targeted."""
+    rows = []
+    for appellation, target_id in MANUAL_APPELLATIONS.items():
+        normalized = _normalize(appellation)
+        if only is not None and normalized not in only:
+            continue
+        rows.append(
+            (target_id, MANUAL_CALLER_ID, normalized, GLOBAL_MIN_COUNT))
+    return rows
 
 _HONORIFIC = re.compile(r"(?:さん|ちゃん|くん|氏|さま|先輩|先生)")
 _NAME_RUN = re.compile(r"[^\s、,。.!！?？「」『』()（）<>:：/\\]+$")
@@ -579,10 +613,16 @@ class AppellationIndex:
 
     @classmethod
     def load(cls, db):
-        rows = db.execute(
-            "SELECT target_id, caller_id, appellation, count FROM appellations"
-        ).fetchall()
-        return cls(rows)
+        try:
+            rows = db.execute(
+                "SELECT target_id, caller_id, appellation, count FROM appellations"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            # Mining has never run on this archive: the mined graph
+            # is empty, but the owner-confirmed registrations are
+            # code, not table rows, and still apply.
+            rows = []
+        return cls([*rows, *manual_appellation_rows()])
 
     @classmethod
     def load_for_text(cls, db, normalized_text):
@@ -595,12 +635,15 @@ class AppellationIndex:
         candidates = extract_appellations(normalized_text)
         if not candidates:
             return None
-        rows = db.execute(
-            "SELECT target_id, caller_id, appellation, count FROM appellations "
-            f"WHERE appellation IN ({','.join('?' for _ in candidates)})",
-            candidates,
-        ).fetchall()
-        return cls(rows)
+        try:
+            rows = db.execute(
+                "SELECT target_id, caller_id, appellation, count FROM appellations "
+                f"WHERE appellation IN ({','.join('?' for _ in candidates)})",
+                candidates,
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = []  # No mining yet; see load().
+        return cls([*rows, *manual_appellation_rows(candidates)])
 
     @staticmethod
     def _mentioned(appellation, normalized_text):

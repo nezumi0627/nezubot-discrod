@@ -29,6 +29,16 @@ _FOLLOWUP_START = re.compile(
 _SELF_COMPARE = re.compile(
     r"(?:俺|おれ|自分|僕|ぼく|うち|わたし|私)(?:とか|も|はどう|ってどう|は？|は\?)"
 )
+# A correction aimed at the previous answer — 「同じことを繰り返すん
+# じゃなくて」 — names nothing and asks nothing on its own: its whole
+# meaning is the exchange it corrects. (The noun 繰り返し in a
+# self-contained question — 「繰り返し使える関数は？」 — is not this
+# shape; only the complaint verb forms and an utterance-final
+# じゃなくて count.)
+_CORRECTION = re.compile(
+    r"(?:じゃなくて|じゃないって)[。．！!？?\s]*$"
+    r"|繰り返すんじゃ|繰り返して(?:る|ます)|繰り返すな|同じことを繰り返"
+)
 MAX_REWRITE_CHARS = 500
 MAX_CONTEXT_CHARS = 600
 
@@ -43,14 +53,15 @@ def _clip(text, limit):
 def needs_rewrite(text):
     """Whether a question depends on context to mean anything to a
     search engine: it carries a demonstrative, opens with a follow-up
-    connective, compares the speaker to a running subject, or is a
-    very short question hanging on a conversation."""
+    connective, compares the speaker to a running subject, corrects
+    the previous answer, or is a very short question hanging on a
+    conversation."""
     body = str(text or "").strip()
     if not body:
         return False
     if _DEMONSTRATIVE.search(body) or _FOLLOWUP_START.search(body):
         return True
-    if _SELF_COMPARE.search(body):
+    if _SELF_COMPARE.search(body) or _CORRECTION.search(body):
         return True
     return len(body) <= 8 and body.endswith(("？", "?", "の", "か"))
 

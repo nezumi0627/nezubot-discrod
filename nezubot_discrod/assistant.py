@@ -118,6 +118,65 @@ def draft_contradicts_first_activity(draft, fact):
     return any(value not in (jst_tuple, utc_tuple) for value in stated)
 
 
+_ECHO_QUOTED = re.compile(r"[「『]([^」』]{2,})[」』]")
+
+
+def _echo_normalize(text):
+    """Text reduced to its letter/number skeleton for echo matching:
+    NFKC-folded, whitespace, punctuation and symbols (emoji included)
+    dropped, so a copy that only re-dresses the original still
+    compares equal to it."""
+    normalized = unicodedata.normalize("NFKC", text or "")
+    return "".join(
+        char for char in normalized
+        if not char.isspace() and unicodedata.category(char)[0] not in ("P", "S")
+    )
+
+
+def _bigram_dice(left, right):
+    if len(left) < 2 or len(right) < 2:
+        return 0.0
+    left_grams = {left[i:i + 2] for i in range(len(left) - 1)}
+    right_grams = {right[i:i + 2] for i in range(len(right) - 1)}
+    return 2 * len(left_grams & right_grams) / (len(left_grams) + len(right_grams))
+
+
+def draft_echoes_single_message(draft, candidates):
+    """Whether the draft passes off a near-copy of ONE recent message
+    by the imitation's target as its substance — the 2026-11-27 18:19
+    shape: the target's latest message (「鈴木設備 vs 鈴木工業」,
+    posted a minute earlier) quoted verbatim as the style
+    description, with a word-swapped variant offered as the
+    imitation. The comparison runs over the draft's quoted segments
+    (where an imitation is normally presented), or the whole draft
+    when nothing is quoted, against the target's recent messages:
+    an exact/contained match after normalization, or a character-
+    bigram Dice of at least 0.6, counts as an echo. Quoting a
+    message to discuss it in a longer answer whose quoted segments
+    are the model's own synthesis does not fire this; on an
+    imitation turn, though, a verbatim quote of the target's own
+    recent line IS the failure, so it is not exempted."""
+    if not draft or not candidates:
+        return False
+    normalized_candidates = [
+        value for value in (_echo_normalize(text) for text in candidates)
+        if len(value) >= 4
+    ]
+    if not normalized_candidates:
+        return False
+    segments = _ECHO_QUOTED.findall(draft) or [draft]
+    for segment in segments:
+        seg = _echo_normalize(segment)
+        if len(seg) < 4:
+            continue
+        for candidate in normalized_candidates:
+            if seg == candidate or seg in candidate or candidate in seg:
+                return True
+            if _bigram_dice(seg, candidate) >= 0.6:
+                return True
+    return False
+
+
 # Questions the dedicated weather/clock tools answer directly. Running
 # the full server-log pre-retrieval for them (0.85s median, 2.4s p90 in
 # production) is pure added latency: the archive has nothing to say
@@ -722,6 +781,7 @@ class Assistant:
         claim_evidence = ""
         claim_author_hits = []
         delivered_first_activity = None
+        imitation_gate = None
         if log is not None and not ambient and not web_lookup and not instant_lookup \
                 and not server_fact:
             automatic_channels = (
@@ -943,6 +1003,39 @@ class Assistant:
                         marker = rendered.find(CLAIM_CHECK_HEADER[:8])
                         if marker >= 0:
                             claim_evidence = rendered[marker:marker + 1200]
+                if diagnostics.get("imitation_topic"):
+                    # Arm the imitation draft gate: the turn asks for
+                    # an imitation of the one resolved person, so the
+                    # finished draft can be checked against that
+                    # person's LATEST message in this channel (the
+                    # archive's latest hits, already fetched above)
+                    # for the single-message echo shape — the incident
+                    # shape, where the model traced the message posted
+                    # a minute earlier. Older messages are the style
+                    # sample's territory: quoting one as an example
+                    # inside a synthesis is legitimate and must not
+                    # fire. (Outside the claim_dispute block above: an
+                    # imitation request is not a dispute, so the
+                    # arming must not ride on it the way the
+                    # dispute-shaped gates do.)
+                    resolved_people = diagnostics.get("people") or []
+                    if len(resolved_people) == 1:
+                        person_id = str(resolved_people[0])
+                        imitation_gate = {
+                            "sufficient": bool(
+                                diagnostics.get("style_delivered")
+                                and diagnostics.get("style_sufficient")),
+                            "short": bool(
+                                diagnostics.get("style_delivered")
+                                and not diagnostics.get("style_sufficient")),
+                            # `recent` is chronological (oldest
+                            # first), so the person's latest message
+                            # is the last matching hit.
+                            "recent_texts": [
+                                hit.text for hit in recent
+                                if str(hit.author_id) == person_id
+                            ][-1:],
+                        }
                 turn_people = resolved
                 settled = (
                     resolved[0] if len(resolved) == 1
@@ -1225,6 +1318,71 @@ class Assistant:
                     "発言であり、Discord のサーバー参加日時そのものではない）"
                     "を付けてください。下書きの日付を繰り返さないでください。"
                 ),
+            )
+            if revised:
+                answer = revised
+        if (
+            imitation_gate is not None and not ambient
+            and self.system_prompt == SYSTEM
+            and draft_echoes_single_message(
+                answer, imitation_gate["recent_texts"])
+        ):
+            # Imitation gate, draft inspection: the turn asked for an
+            # imitation and the draft's substance is a near-copy of
+            # the target's latest message in this channel — the
+            # 2026-11-27 18:19 shape, where the style block's prompt
+            # guidance alone cannot be trusted to stop the model
+            # tracing the transcript's last line. One re-answer over
+            # the same context; the nudge's content follows what the
+            # turn's materials actually held (a sufficient style
+            # sample to synthesize from, an explicit insufficiency to
+            # report, or neither).
+            logger.info(
+                "Imitation gate: revising an echo draft (turn_id=%s)",
+                turn_id,
+            )
+            if imitation_gate["sufficient"]:
+                imitation_nudge = (
+                    "【下書きの見直し】あなたの下書き（このターンの回答案）は、"
+                    "物真似の対象の直近の発言そのまま、または語を少し"
+                    "差し替えただけのなぞりになっています。"
+                    f"下書き: 「{answer[:600]}」 "
+                    "retrieved_server_context の「物真似サンプル」に、"
+                    "その人の時期を分散した実発言と、文字数の中央値・"
+                    "短文の割合が入っています。単一の発言（特に直近の"
+                    "発言）をなぞるのではなく、複数サンプルに共通する"
+                    "癖（話題の寄り方・口調・文の長さ・語尾）を合成して、"
+                    "その人が言いそうな新しい一言を作ってください。"
+                    "サンプルや直近の発言の文面をそのまま引用して"
+                    "済ませないでください。"
+                )
+            elif imitation_gate["short"]:
+                imitation_nudge = (
+                    "【下書きの見直し】あなたの下書き（このターンの回答案）は、"
+                    "物真似の対象の直近の発言そのまま、または語を少し"
+                    "差し替えただけのなぞりになっています。"
+                    f"下書き: 「{answer[:600]}」 "
+                    "このターンの「物真似サンプル」は材料不足でした。"
+                    "材料が足りないのに直近の発言をなぞって物真似の"
+                    "ふりをせず、その人の発言サンプルが足りなくて"
+                    "物真似は作れないことを正直に伝えてください。"
+                )
+            else:
+                imitation_nudge = (
+                    "【下書きの見直し】あなたの下書き（このターンの回答案）は、"
+                    "物真似の対象の直近の発言そのまま、または語を少し"
+                    "差し替えただけのなぞりになっています。"
+                    f"下書き: 「{answer[:600]}」 "
+                    "単一の発言をなぞるのは物真似ではありません。"
+                    "その人の複数の発言から癖を合成して言い直すか、"
+                    "材料が無ければ物真似は作れないと正直に伝えて"
+                    "ください。下書きのなぞりを繰り返さないでください。"
+                )
+            revised = await self._revise_claim_draft(
+                model=model, messages=messages, draft=answer,
+                wiki=wiki, log=log, history_key=history_key,
+                private_read=private_read, self_improve=self_improve,
+                nudge=imitation_nudge,
             )
             if revised:
                 answer = revised
