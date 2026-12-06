@@ -48,9 +48,12 @@ a crashed browser or a failed navigation is logged and reported as
 
 import asyncio
 import base64
+import ipaddress
 import logging
 import os
+import socket
 from html.parser import HTMLParser
+from time import monotonic
 from urllib.parse import parse_qs, quote_plus, unquote, urlsplit
 
 from nezubot_discrod.web_tools import (
@@ -86,6 +89,12 @@ BROWSER_SEARCH_TIMEOUT = 55
 # page the model explicitly asked for, inside the same tool-call cap.
 BROWSE_TIMEOUT = 45
 NAVIGATION_TIMEOUT_MS = 15000
+# browse_page renders pages the model explicitly chose — often heavy
+# commerce pages whose domcontentloaded is held open by tracker
+# floods — so it gets a longer navigation budget than search
+# rendering (measured 2026-11-29: a Rakuten item page needed ~17s,
+# and its DOM was fully usable even when the event never fired).
+BROWSE_NAVIGATION_TIMEOUT_MS = 30000
 # Let the result DOM settle briefly after domcontentloaded.
 SETTLE_MS = 400
 DEFAULT_LIMIT = 5
@@ -333,6 +342,8 @@ class _EgressRelay:
                 raise WebError("relay only tunnels port 443")
             vet_url(f"https://{host}/")
             vet_proxy_url(f"https://{host}/")
+            if not await _host_resolution_ok(host):
+                raise WebError("hostname resolves to a local address")
         except WebError:
             client_writer.write(b"HTTP/1.1 403 Forbidden\r\n\r\n")
             await client_writer.drain()
@@ -379,6 +390,8 @@ class _EgressRelay:
             if urlsplit(canonical).scheme != "http":
                 raise WebError("relay forwards plain HTTP only")
             vet_proxy_url(canonical)
+            if not await _host_resolution_ok(urlsplit(canonical).hostname):
+                raise WebError("hostname resolves to a local address")
         except WebError:
             client_writer.write(b"HTTP/1.1 403 Forbidden\r\n\r\n")
             await client_writer.drain()
@@ -524,19 +537,32 @@ class BrowserSearch:
                 accept_downloads=False,
             )
             try:
-                await context.route("**/*", _guard_browse_route)
-                try:
-                    await context.route_web_socket("**/*", _guard_browse_socket)
-                except Exception:
-                    # Older drivers lack WebSocket routing; the HTTP
-                    # guard and the relay's CONNECT vetting still apply.
-                    pass
+                await _install_guards(context)
                 page = await context.new_page()
-                await page.goto(
-                    url,
-                    wait_until="domcontentloaded",
-                    timeout=NAVIGATION_TIMEOUT_MS,
+                from playwright.async_api import (
+                    TimeoutError as PlaywrightTimeoutError,
                 )
+
+                navigation_timed_out = False
+                try:
+                    await page.goto(
+                        url,
+                        wait_until="domcontentloaded",
+                        timeout=BROWSE_NAVIGATION_TIMEOUT_MS,
+                    )
+                except PlaywrightTimeoutError:
+                    # The navigation itself committed; only the
+                    # domcontentloaded event is still pending behind
+                    # slow third-party resources. Harvest the DOM
+                    # that is already rendered instead of failing —
+                    # the final-URL vetting below still rejects a
+                    # navigation that never left about:blank.
+                    navigation_timed_out = True
+                    logger.info(
+                        "browser browse navigation timed out for %s; "
+                        "harvesting the rendered DOM",
+                        urlsplit(url).hostname,
+                    )
                 await page.wait_for_timeout(SETTLE_MS)
                 final_url = page.url
                 try:
@@ -548,7 +574,15 @@ class BrowserSearch:
                     )
                     return None
                 title = await page.title()
-                html = await page.content()
+                try:
+                    html = await page.content()
+                except Exception:
+                    if not navigation_timed_out:
+                        raise
+                    # The page was still swapping its DOM in when the
+                    # navigation timed out; give it one more moment.
+                    await page.wait_for_timeout(1500)
+                    html = await page.content()
                 return {
                     "url": final_url,
                     "title": (title or "")[:300],
@@ -601,7 +635,7 @@ class BrowserSearch:
                 locale="ja-JP", user_agent=self._user_agent()
             )
             try:
-                await context.route("**/*", _block_heavy_resources)
+                await _install_guards(context)
                 page = await context.new_page()
                 await page.goto(
                     url,
@@ -735,13 +769,6 @@ class BrowserSearch:
         asyncio.ensure_future(self._drop_browser())
 
 
-async def _block_heavy_resources(route):
-    if route.request.resource_type in _BLOCKED_RESOURCE_TYPES:
-        await route.abort()
-    else:
-        await route.continue_()
-
-
 def _vet_or_none(url):
     try:
         vet_url(url)
@@ -750,6 +777,98 @@ def _vet_or_none(url):
     except WebError:
         return False
     return True
+
+
+# Addresses a resolved hostname must never point at: the loopback and
+# link-local ranges (this VM's own services, the devin bridge, the
+# relay itself, cloud metadata), RFC 1918 / CGNAT space, and IPv6
+# unique-local addresses. Deliberately NOT "everything non-global":
+# this cell's resolver answers 198.18.0.0/15 (benchmarking) for public
+# names, and literal IPs already get the strict public_ip treatment
+# in vet_url — this screen exists to stop names resolving at local
+# targets, which is the hole string vetting alone leaves open.
+_LOCAL_TARGET_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def _is_local_target(value):
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return True
+    return (
+        address.is_loopback
+        or address.is_link_local
+        or address.is_multicast
+        or address.is_unspecified
+        or any(address in network for network in _LOCAL_TARGET_NETWORKS)
+    )
+
+
+_RESOLUTION_TTL = 60.0
+_RESOLUTION_CACHE = {}  # host -> (expires_at, ok)
+
+
+async def _resolve_addresses(host):
+    """Test seam: all resolved addresses of *host* as strings."""
+    infos = await asyncio.get_running_loop().getaddrinfo(
+        host, None, type=socket.SOCK_STREAM
+    )
+    return [info[4][0] for info in infos]
+
+
+async def _host_resolution_ok(host):
+    """True unless *host* resolves to a local-network address.
+
+    A literal IP needs no resolution (vet_url already enforced
+    public_ip on it). A resolution failure allows: through the egress
+    proxy the proxy resolves the name, and a direct connection would
+    simply fail — blocking would break proxied browsing for names the
+    local resolver cannot see. Residual TOCTOU: Chromium re-resolves
+    at connect time, so a TTL-0 rebinding between this check and the
+    connection is not closed; the check screens every statically
+    resolving local target, which is the realistic case.
+    """
+    if not host:
+        return False
+    host = host.strip("[]")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return True
+    now = monotonic()
+    cached = _RESOLUTION_CACHE.get(host)
+    if cached is not None and cached[0] > now:
+        return cached[1]
+    try:
+        addresses = await _resolve_addresses(host)
+    except Exception:
+        return True
+    ok = bool(addresses) and not any(_is_local_target(a) for a in addresses)
+    if len(_RESOLUTION_CACHE) > 512:
+        _RESOLUTION_CACHE.clear()
+    _RESOLUTION_CACHE[host] = (now + _RESOLUTION_TTL, ok)
+    return ok
+
+
+async def _install_guards(context):
+    """Install the SSRF guard (plus the heavy-resource abort) on a
+    fresh browser context; used by browse_page and by search-tier
+    rendering, whose pages are equally attacker-influenced."""
+    await context.route("**/*", _guard_browse_route)
+    try:
+        await context.route_web_socket("**/*", _guard_browse_socket)
+    except Exception:
+        # Older drivers lack WebSocket routing; the HTTP guard and the
+        # relay's CONNECT vetting still apply.
+        pass
 
 
 async def _guard_browse_route(route):
@@ -761,9 +880,11 @@ async def _guard_browse_route(route):
     bridge, the relay, metadata endpoints. Every HTTP(S) request is
     therefore vetted with the same rules as the HTTP tier and aborted
     when its target is loopback, private, link-local or otherwise
-    non-public. Page-internal schemes (data:, blob:, about:) cannot
-    reach the network and pass; any other scheme is aborted. Heavy
-    resources keep the search tier's abort.
+    non-public — including names that only resolve to such an address
+    (DNS rebinding), which string vetting alone used to pass.
+    Page-internal schemes (data:, blob:, about:) cannot reach the
+    network and pass; any other scheme is aborted. Heavy resources
+    keep the search tier's abort.
     """
     request = route.request
     if request.resource_type in _BLOCKED_RESOURCE_TYPES:
@@ -774,6 +895,9 @@ async def _guard_browse_route(route):
         await route.continue_()
         return
     if not _vet_or_none(url):
+        await route.abort()
+        return
+    if not await _host_resolution_ok(urlsplit(url).hostname):
         await route.abort()
         return
     await route.continue_()
@@ -791,6 +915,9 @@ async def _guard_browse_socket(route):
     elif url.startswith("ws://"):
         url = "http://" + url[len("ws://"):]
     if not _vet_or_none(url):
+        await route.close()
+        return
+    if not await _host_resolution_ok(urlsplit(url).hostname):
         await route.close()
         return
     await route.connect_to_server()

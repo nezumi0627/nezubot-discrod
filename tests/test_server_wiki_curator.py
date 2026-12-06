@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -266,3 +267,40 @@ def test_devin_error_is_raised_without_token(tmp_path):
             model="swe-2-1", timeout=30, bridge_url="http://127.0.0.1:9",
             env_path=tmp_path / "missing.env", sessions_dir=tmp_path,
             attempts=1)
+
+
+def test_curator_parallel_cycle_verifies_pages_concurrently(wiki):
+    wiki.archive.upsert_many([
+        record(1, author="42", name="Alice", text="Alice likes Rust"),
+        record(2, author="43", name="Bob", text="Bob likes Python"),
+        record(3, author="44", name="Carol", text="Carol likes Go"),
+        record(4, author="45", name="Dan", text="Dan likes Zig"),
+    ])
+    wiki.build(build_summarize, model="test")
+    thread_ids = set()
+    base_fake = verdicts_fake({
+        "Alice likes Rust": {
+            "verdict": "stale",
+            "corrected_summary": "Alice likes Rust and Go",
+        },
+        "Bob likes Python": {"verdict": "unsupported", "corrected_summary": None},
+    })
+
+    def tracking_fake(system, payload):
+        thread_ids.add(threading.get_ident())
+        time.sleep(0.05)
+        return base_fake(system, payload)
+
+    result = make_curator(wiki, tracking_fake, parallel=2).run_cycle(max_units=4)
+    assert result.failures == 0
+    assert result.units == 4 and result.pages == 4 and result.checked == 4
+    assert result.updated == 1 and result.removed == 1
+    assert len(thread_ids) >= 2
+    db = wiki_db(wiki)
+    summaries = {row["summary"] for row in db.execute(
+        "SELECT summary FROM server_wiki_entry WHERE summary <> ''")}
+    assert "Alice likes Rust and Go" in summaries
+    assert "Bob likes Python" not in summaries
+    state = db.execute("SELECT * FROM server_wiki_curation_state").fetchall()
+    assert len(state) == 4
+    assert all(row["last_verified_at"] for row in state)

@@ -23,5 +23,5 @@ if ! flock -n 9; then
 fi
 exec .venv/bin/python -m nezubot_discrod.server_wiki_curator \
   --db "$HOME/.nezubot-discrod/server_log.db" \
-  --watch --units 4 --interval 600 --call-timeout 900 \
+  --watch --units 12 --interval 180 --call-timeout 900 --parallel 2 \
   >> "$HOME/.nezubot-discrod/wiki-curator.log" 2>&1

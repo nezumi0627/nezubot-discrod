@@ -42,6 +42,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -299,7 +300,8 @@ class _Unit(NamedTuple):
 
 class Curator:
     def __init__(self, archive, wiki_path, summarize, *, backend, model,
-                 dry_run=False, person_slice=10, gap_min_messages=150):
+                 dry_run=False, person_slice=10, gap_min_messages=150,
+                 parallel=1):
         self.archive = archive
         self.wiki_path = Path(wiki_path)
         self.summarize = summarize
@@ -308,6 +310,7 @@ class Curator:
         self.dry_run = dry_run
         self.person_slice = person_slice
         self.gap_min_messages = gap_min_messages
+        self.parallel = max(1, int(parallel))
 
     @contextmanager
     def _writer(self):
@@ -688,6 +691,59 @@ class Curator:
 
     # -- cycle ------------------------------------------------------------------
 
+    def _record_unit_state(self, db, unit, counts, ts):
+        result = _json(counts)
+        with db:
+            for (kind, key), (cursor, rounds_delta) in unit.slices.items():
+                db.execute(
+                    "INSERT INTO server_wiki_curation_state VALUES (?,?,?,?,?,?,?) "
+                    "ON CONFLICT(guild, kind, key) DO UPDATE SET "
+                    "last_verified_at = excluded.last_verified_at, "
+                    "entry_cursor = excluded.entry_cursor, "
+                    "rounds = server_wiki_curation_state.rounds + ?, "
+                    "last_result = excluded.last_result",
+                    (self.archive.guild_id, kind, key, ts, cursor,
+                     rounds_delta, result, rounds_delta),
+                )
+
+    def _process_unit(self, unit, ts):
+        """Verify one planned unit on this thread's own connections.
+
+        Returns (counts, failures); counts is None when the unit itself
+        failed. Planned units never share a page, and every write is a
+        short transaction, so units are safe to run concurrently as long
+        as each thread uses its own SQLite connections. Gap filling runs
+        once per cycle outside the unit loop (see run_cycle), so it never
+        races with itself.
+        """
+        counts = None
+        failures = 0
+        with _readonly(self.archive.path) as archive, self._writer() as db:
+            try:
+                counts = self._verify_unit(archive, db, unit, ts)
+            except Exception:
+                failures += 1
+                logger.exception(
+                    "Curator unit failed for pages %s", unit.pages)
+                return counts, failures
+            if not self.dry_run:
+                try:
+                    self._record_unit_state(db, unit, counts, ts)
+                except Exception:
+                    failures += 1
+                    logger.exception(
+                        "Curator state update failed for pages %s", unit.pages)
+        return counts, failures
+
+    def _run_gap_fill(self, ts):
+        """Run the once-per-cycle gap fill on its own connections."""
+        try:
+            with _readonly(self.archive.path) as archive, self._writer() as db:
+                return self._gap_fill_person(archive, db, ts), 0
+        except Exception:
+            logger.exception("Curator gap-fill failed")
+            return 0, 1
+
     def run_cycle(self, max_units=4):
         if not self.wiki_path.exists():
             logger.warning("Curator: wiki DB %s does not exist yet", self.wiki_path)
@@ -695,39 +751,45 @@ class Curator:
         ts = _now()
         totals = dict(units=0, pages=0, checked=0, updated=0, removed=0,
                       added=0, deduped=0, notes=0, failures=0)
-        with _readonly(self.archive.path) as archive, self._writer() as db:
-            units = self._plan_units(db, max_units)
-            for unit in units:
-                totals["units"] += 1
+        if self.parallel <= 1:
+            with _readonly(self.archive.path) as archive, self._writer() as db:
+                units = self._plan_units(db, max_units)
+                for unit in units:
+                    totals["units"] += 1
+                    try:
+                        counts = self._verify_unit(archive, db, unit, ts)
+                    except Exception:
+                        totals["failures"] += 1
+                        logger.exception(
+                            "Curator unit failed for pages %s", unit.pages)
+                        continue
+                    for name, value in counts.items():
+                        totals[name] += value
+                    totals["pages"] += len(unit.pages)
+                    if not self.dry_run:
+                        self._record_unit_state(db, unit, counts, ts)
                 try:
-                    counts = self._verify_unit(archive, db, unit, ts)
+                    totals["added"] += self._gap_fill_person(archive, db, ts)
                 except Exception:
                     totals["failures"] += 1
-                    logger.exception(
-                        "Curator unit failed for pages %s", unit.pages)
-                    continue
-                for name, value in counts.items():
-                    totals[name] += value
-                totals["pages"] += len(unit.pages)
-                if not self.dry_run:
-                    result = _json(counts)
-                    with db:
-                        for (kind, key), (cursor, rounds_delta) in unit.slices.items():
-                            db.execute(
-                                "INSERT INTO server_wiki_curation_state VALUES (?,?,?,?,?,?,?) "
-                                "ON CONFLICT(guild, kind, key) DO UPDATE SET "
-                                "last_verified_at = excluded.last_verified_at, "
-                                "entry_cursor = excluded.entry_cursor, "
-                                "rounds = server_wiki_curation_state.rounds + ?, "
-                                "last_result = excluded.last_result",
-                                (self.archive.guild_id, kind, key, ts, cursor,
-                                 rounds_delta, result, rounds_delta),
-                            )
-            try:
-                totals["added"] += self._gap_fill_person(archive, db, ts)
-            except Exception:
-                totals["failures"] += 1
-                logger.exception("Curator gap-fill failed")
+                    logger.exception("Curator gap-fill failed")
+            return CycleResult(**totals)
+        with self._writer() as db:
+            units = self._plan_units(db, max_units)
+        with ThreadPoolExecutor(max_workers=self.parallel) as pool:
+            results = list(pool.map(
+                lambda unit: self._process_unit(unit, ts), units))
+        for unit, (counts, failures) in zip(units, results, strict=True):
+            totals["units"] += 1
+            totals["failures"] += failures
+            if counts is None:
+                continue
+            for name, value in counts.items():
+                totals[name] += value
+            totals["pages"] += len(unit.pages)
+        added, gap_failures = self._run_gap_fill(ts)
+        totals["added"] += added
+        totals["failures"] += gap_failures
         return CycleResult(**totals)
 
 
@@ -743,7 +805,8 @@ def _run_one_cycle(args, summarize, model):
     curator = Curator(
         archive, wiki_path, summarize, backend=args.backend, model=model,
         dry_run=args.dry_run, person_slice=args.person_slice,
-        gap_min_messages=args.gap_min_messages)
+        gap_min_messages=args.gap_min_messages,
+        parallel=getattr(args, "parallel", 1))
     return curator.run_cycle(max_units=args.units)
 
 
@@ -762,6 +825,9 @@ def main(argv=None):
     parser.add_argument("--model", help="Backend model (Devin default: swe-2-1)")
     parser.add_argument("--units", type=int, default=4,
                         help="Verification units per cycle")
+    parser.add_argument("--parallel", type=int,
+                        default=int(os.getenv("SERVER_WIKI_CURATOR_PARALLEL", "1")),
+                        help="Verification units processed concurrently (1-4)")
     parser.add_argument("--person-slice", type=int, default=10,
                         help="Entries verified per person page visit")
     parser.add_argument("--gap-min-messages", type=int, default=150,
@@ -782,6 +848,8 @@ def main(argv=None):
         parser.error("--guild-id must be a numeric Discord ID")
     if not 1 <= args.units <= 32 or not 1 <= args.person_slice <= 50:
         parser.error("Use --units 1–32 and --person-slice 1–50")
+    if not 1 <= args.parallel <= 4:
+        parser.error("Use --parallel 1–4")
     if not 10 <= args.call_timeout <= 1700:
         parser.error("Use --call-timeout 10–1700 seconds")
     logging.basicConfig(
@@ -789,8 +857,8 @@ def main(argv=None):
         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     summarize, model = make_summarize(
         args.backend, model=args.model, timeout=args.call_timeout)
-    logger.info("Server Wiki curator: backend=%s model=%s watch=%s dry_run=%s",
-                args.backend, model, args.watch, args.dry_run)
+    logger.info("Server Wiki curator: backend=%s model=%s watch=%s dry_run=%s parallel=%s",
+                args.backend, model, args.watch, args.dry_run, args.parallel)
     if not args.watch:
         result = _run_one_cycle(args, summarize, model)
         print(f"Server Wiki curator: {result}")

@@ -182,3 +182,25 @@ def test_disk_cache_corruption_falls_back_to_rebuild(tmp_path):
         db.execute("BEGIN")
         assert dense2._sync(db) is True
     assert dense2.rebuilds == 1 and dense2.size == 2
+
+
+def test_disk_cache_restores_with_static_model_configured(tmp_path, monkeypatch):
+    # Production configures a static-distillation model. The first
+    # sync of a new process must still restore from the disk cache
+    # instead of rebuilding (regression: the index started with
+    # static_model=None, so the restore gate always saw a change).
+    monkeypatch.setenv("SERVER_LOG_STATIC_MODEL", "fake-static-model")
+    path = tmp_path / "archive" / "server_log.db"
+    store = dense_store(ServerLog(path))
+    store.upsert_many([record(1, text="semantic original"), record(2, text="Rust original")])
+    store.embed_pending()
+    store._dense.refresh_snapshot()
+    cache = path.parent / (path.name + ".dense-cache")
+    assert (cache / "meta.json").exists()
+
+    store2 = dense_store(ServerLog(path))
+    dense2 = store2.enable_dense()
+    with store2.connect() as db:
+        db.execute("BEGIN")
+        assert dense2._sync(db) is True
+    assert dense2.rebuilds == 0 and dense2.size == 2

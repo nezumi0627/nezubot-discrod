@@ -392,7 +392,11 @@ def test_server_wiki_warms_expiring_auth_in_an_isolated_home(
             await worker.close()
 
     asyncio.run(scenario())
-    assert original.read_text() == expired
+    # The server still runs against the isolated copy, but a successful
+    # refresh is now persisted back over the stored auth.json: refresh
+    # tokens rotate on use, so leaving the refreshed credentials only
+    # in the throwaway runtime home strands the login (2026-12-04).
+    assert original.read_text() == (fresh if refresh_succeeds else expired)
     assert process.sent[-1]["params"] == {"refreshToken": True}
 
 
@@ -531,3 +535,80 @@ def test_server_env_omits_timezone_when_unset(monkeypatch, tmp_path):
     monkeypatch.delenv("TZ", raising=False)
     env = CodexClient._server_env(tmp_path)
     assert "TZ" not in env
+
+
+def _auth_file(directory, exp):
+    def b64(obj):
+        raw = json.dumps(obj).encode()
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    token = f"{b64({'alg': 'none'})}.{b64({'exp': exp})}.sig"
+    path = directory / "auth.json"
+    path.write_text(json.dumps({
+        "tokens": {"access_token": token},
+        "last_refresh": "2026-01-01T00:00:00Z",
+    }))
+    return path
+
+
+def test_access_token_expiry_reads_exp(tmp_path):
+    from nezubot_discrod.codex import _access_token_expiry
+
+    path = _auth_file(tmp_path, 1893456000)
+    assert _access_token_expiry(path) == 1893456000.0
+
+
+def test_access_token_expiry_none_for_garbage_and_missing(tmp_path):
+    from nezubot_discrod.codex import _access_token_expiry
+
+    bad = tmp_path / "auth.json"
+    bad.write_text("not json")
+    assert _access_token_expiry(bad) is None
+    assert _access_token_expiry(tmp_path / "missing.json") is None
+
+
+def test_persist_refreshed_auth_overwrites_older_stored(tmp_path):
+    from nezubot_discrod.codex import _access_token_expiry
+
+    stored_home = tmp_path / "stored"
+    stored_home.mkdir()
+    _auth_file(stored_home, 1000)
+    root = tmp_path / "runtime"
+    (root / "home").mkdir(parents=True)
+    _auth_file(root / "home", 2000)
+    client = SimpleNamespace(
+        settings=SimpleNamespace(codex_home=str(stored_home)))
+    CodexClient._persist_refreshed_auth(client, root)
+    assert _access_token_expiry(stored_home / "auth.json") == 2000.0
+
+
+def test_persist_refreshed_auth_keeps_newer_stored(tmp_path):
+    from nezubot_discrod.codex import _access_token_expiry
+
+    stored_home = tmp_path / "stored"
+    stored_home.mkdir()
+    _auth_file(stored_home, 3000)
+    root = tmp_path / "runtime"
+    (root / "home").mkdir(parents=True)
+    _auth_file(root / "home", 2000)
+    client = SimpleNamespace(
+        settings=SimpleNamespace(codex_home=str(stored_home)))
+    CodexClient._persist_refreshed_auth(client, root)
+    assert _access_token_expiry(stored_home / "auth.json") == 3000.0
+
+
+def test_recopied_stored_auth_only_when_fresher(tmp_path):
+    stored_home = tmp_path / "stored"
+    stored_home.mkdir()
+    _auth_file(stored_home, 2000)
+    root = tmp_path / "runtime"
+    (root / "home").mkdir(parents=True)
+    copy_path = _auth_file(root / "home", 1000)
+    client = SimpleNamespace(
+        settings=SimpleNamespace(codex_home=str(stored_home)),
+        runtime=SimpleNamespace(name=str(root)))
+    assert CodexClient._recopy_stored_auth(client) is True
+    from nezubot_discrod.codex import _access_token_expiry
+
+    assert _access_token_expiry(copy_path) == 2000.0
+    assert CodexClient._recopy_stored_auth(client) is False

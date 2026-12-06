@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from nezubot_discrod import web_browser as _wb
 from nezubot_discrod.web_browser import BrowserSearch, _EgressRelay, parse_bing
 from nezubot_discrod.web_tools import BROWSER_RESULT_NOTE, WebError, WebTools
 
@@ -262,3 +263,132 @@ def test_browser_tier_kill_switch(monkeypatch):
     # Plain construction never wires the tier: unit tests and helper
     # contexts stay HTTP-only and hermetic.
     assert WebTools()._browser_search is None
+
+
+# --- SSRF guard: resolved-IP vetting (S-1) + render-tier wiring (S-2) ---
+
+
+class _FakeRoute:
+    def __init__(self, url, resource_type="document"):
+        self.request = SimpleNamespace(url=url, resource_type=resource_type)
+        self.aborted = False
+        self.continued = False
+
+    async def abort(self):
+        self.aborted = True
+
+    async def continue_(self):
+        self.continued = True
+
+
+class _FakeSocketRoute:
+    def __init__(self, url):
+        self.url = url
+        self.closed = False
+        self.connected = False
+
+    async def close(self):
+        self.closed = True
+
+    async def connect_to_server(self):
+        self.connected = True
+
+
+class _FakeContext:
+    def __init__(self):
+        self.routes = []
+        self.socket_routes = []
+
+    async def route(self, pattern, handler):
+        self.routes.append((pattern, handler))
+
+    async def route_web_socket(self, pattern, handler):
+        self.socket_routes.append((pattern, handler))
+
+
+def _resolve_map(monkeypatch, mapping):
+    monkeypatch.setattr(_wb, "_RESOLUTION_CACHE", {})
+
+    async def fake(host):
+        if isinstance(mapping, Exception):
+            raise mapping
+        return mapping[host]
+
+    monkeypatch.setattr(_wb, "_resolve_addresses", fake)
+
+
+def test_guard_aborts_name_resolving_to_localhost(monkeypatch):
+    _resolve_map(monkeypatch, {"internal.example.com": ["127.0.0.1"]})
+    route = _FakeRoute("https://internal.example.com/x")
+    asyncio.run(_wb._guard_browse_route(route))
+    assert route.aborted and not route.continued
+
+
+def test_guard_aborts_name_resolving_to_link_local(monkeypatch):
+    _resolve_map(monkeypatch, {"meta.example.com": ["169.254.169.254"]})
+    route = _FakeRoute("https://meta.example.com/latest/meta-data/")
+    asyncio.run(_wb._guard_browse_route(route))
+    assert route.aborted and not route.continued
+
+
+def test_guard_allows_name_resolving_to_public(monkeypatch):
+    _resolve_map(monkeypatch, {"example.org": ["93.184.216.34"]})
+    route = _FakeRoute("https://example.org/story")
+    asyncio.run(_wb._guard_browse_route(route))
+    assert route.continued and not route.aborted
+
+
+def test_guard_skips_resolution_for_literal_public_ip(monkeypatch):
+    calls = []
+    _resolve_map(monkeypatch, {})
+    monkeypatch.setattr(_wb, "_resolve_addresses", lambda host: calls.append(host) or [])
+    route = _FakeRoute("https://93.184.216.34/story")
+    asyncio.run(_wb._guard_browse_route(route))
+    assert route.continued and calls == []
+
+
+def test_guard_allows_when_resolution_fails(monkeypatch):
+    _resolve_map(monkeypatch, OSError("no resolver here"))
+    route = _FakeRoute("https://example.org/story")
+    asyncio.run(_wb._guard_browse_route(route))
+    assert route.continued and not route.aborted
+
+
+def test_guard_keeps_heavy_resource_abort(monkeypatch):
+    _resolve_map(monkeypatch, {"example.org": ["93.184.216.34"]})
+    route = _FakeRoute("https://example.org/pic.png", resource_type="image")
+    asyncio.run(_wb._guard_browse_route(route))
+    assert route.aborted and not route.continued
+
+
+def test_guard_socket_aborts_local_resolution(monkeypatch):
+    _resolve_map(monkeypatch, {"internal.example.com": ["10.0.0.5"]})
+    route = _FakeSocketRoute("wss://internal.example.com/ws")
+    asyncio.run(_wb._guard_browse_socket(route))
+    assert route.closed and not route.connected
+
+
+def test_relay_refuses_connect_to_local_resolving_name(monkeypatch):
+    _resolve_map(monkeypatch, {"meta.example.com": ["169.254.169.254"]})
+
+    async def run():
+        relay = _EgressRelay(upstream="http://127.0.0.1:1")
+        assert await relay.start() is not None
+        try:
+            assert await _relay_request(
+                relay, b"CONNECT meta.example.com:443 HTTP/1.1\r\nHost: x\r\n\r\n"
+            ) == "HTTP/1.1 403 Forbidden"
+        finally:
+            await relay.stop()
+
+    asyncio.run(run())
+
+
+def test_render_and_browse_install_the_same_guard():
+    async def run():
+        context = _FakeContext()
+        await _wb._install_guards(context)
+        assert context.routes == [("**/*", _wb._guard_browse_route)]
+        assert context.socket_routes == [("**/*", _wb._guard_browse_socket)]
+
+    asyncio.run(run())

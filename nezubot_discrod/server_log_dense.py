@@ -133,7 +133,13 @@ class DenseIndex:
         self.sequence = None
         self.model = store.model
         self.contextual = str(store.model or "").endswith("-ctx")
-        self.static_model = None
+        # Seed from the store, like self.model above: starting at None
+        # made the first sync of every process see a phantom static
+        # model change and skip the disk-cache restore, so configuring
+        # a static model forced a full rebuild on every start. The
+        # restore itself re-validates the model pair from the cache
+        # metadata, so seeding the comparison is safe.
+        self.static_model = getattr(store, "static_model", None)
         # Hybrid retrieval: an optional second dense path (e.g. a
         # fine-tuned model) whose vectors live under aux_model. It needs
         # its own query encoder (an ONNX dir or an injected embedder);

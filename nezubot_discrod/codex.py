@@ -328,6 +328,22 @@ def _rate_limited(error):
     )
 
 
+def _access_token_expiry(path):
+    """Epoch seconds of the stored access token's exp claim, or None."""
+    try:
+        auth = json.loads(path.read_bytes())
+        token = auth["tokens"]["access_token"]
+        payload = token.split(".")[1]
+        claims = json.loads(
+            base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        expires = claims["exp"]
+        if type(expires) in (int, float):
+            return float(expires)
+    except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError):
+        pass
+    return None
+
+
 def _auth_needs_refresh(path):
     now = datetime.now(UTC)
     auth = json.loads(path.read_bytes())
@@ -1123,6 +1139,68 @@ class CodexClient:
                 raise RuntimeError("Codex auth.json unavailable; run codex login first") from None
         return Path(self.runtime.name)
 
+    def _persist_refreshed_auth(self, root):
+        """Copy a refreshed runtime auth back over the stored auth.json.
+
+        Refresh tokens rotate on use: a refresh that only lands in the
+        throwaway runtime home is lost on the next process start, and
+        the stored refresh token is then already consumed, so the
+        login dies for good (hit in production 2026-12-04). Persist
+        monotonically — overwrite the stored file only when the
+        runtime copy carries a later access-token expiry, so
+        concurrent clients cannot clobber fresher credentials with
+        older ones. Best effort: failures are logged, never raised.
+        """
+        try:
+            source = root / "home" / "auth.json"
+            target = Path(self.settings.codex_home).expanduser() / "auth.json"
+            if source.resolve() == target.resolve():
+                return
+            source_exp = _access_token_expiry(source)
+            if source_exp is None:
+                return
+            target_exp = _access_token_expiry(target)
+            if target_exp is not None and target_exp >= source_exp:
+                return
+            fd, tmp_name = tempfile.mkstemp(
+                dir=target.parent, prefix=".auth-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(source.read_bytes())
+                os.chmod(tmp_name, 0o600)
+                os.replace(tmp_name, target)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            logger.info("Persisted refreshed Codex auth to %s", target)
+        except Exception:
+            logger.warning("Could not persist refreshed Codex auth", exc_info=True)
+
+    def _recopy_stored_auth(self):
+        """Re-copy the stored auth over this client's runtime copy when
+        the stored file is fresher (another client refreshed and
+        persisted it after this process took its copy). Returns True
+        when the runtime copy changed."""
+        if self.runtime is None:
+            return False
+        target = Path(self.runtime.name) / "home" / "auth.json"
+        stored = Path(self.settings.codex_home).expanduser() / "auth.json"
+        stored_exp = _access_token_expiry(stored)
+        if stored_exp is None:
+            return False
+        copy_exp = _access_token_expiry(target) if target.exists() else None
+        if copy_exp is not None and copy_exp >= stored_exp:
+            return False
+        try:
+            shutil.copyfile(stored, target)
+            target.chmod(0o600)
+        except OSError:
+            return False
+        return True
+
     @staticmethod
     def _server_env(root):
         env = {key: os.environ[key] for key in (
@@ -1207,6 +1285,7 @@ class CodexClient:
                         await server.initialize(refresh_token=True)
                 if _auth_needs_refresh(auth):
                     raise RuntimeError("Codex auth refresh did not produce fresh credentials")
+                self._persist_refreshed_auth(root)
             return auth
 
     @asynccontextmanager
@@ -1281,6 +1360,20 @@ class CodexClient:
                 self._persistent.process.returncode,
             )
             await self._drop_persistent_server_locked("process exited")
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                return await self._start_persistent_server(model)
+            except RuntimeError as error:
+                if (
+                    attempt >= 2
+                    or "ChatGPT login" not in str(error)
+                    or not self._recopy_stored_auth()
+                ):
+                    raise
+
+    async def _start_persistent_server(self, model):
         root = self.prepare_runtime()
         work = root / "work-persistent"
         work.mkdir(exist_ok=True)
@@ -1302,6 +1395,8 @@ class CodexClient:
             except Exception:
                 pass
             raise
+        if refresh:
+            self._persist_refreshed_auth(root)
         self._persistent = server
         self._persistent_ctx = ctx
         self._persistent_work = work
@@ -1452,7 +1547,11 @@ class CodexClient:
         catalog = root / "direct-models.json"
         if not catalog.exists():
             async with self.server(cwd, env) as server:
-                await server.initialize()
+                auth = root / "home" / "auth.json"
+                refresh = _auth_needs_refresh(auth) if auth.exists() else False
+                await server.initialize(refresh_token=refresh)
+                if refresh:
+                    self._persist_refreshed_auth(root)
                 await server.request("model/list", {"includeHidden": True})
                 cache = json.loads((root / "home" / "models_cache.json").read_text())
             models = cache.get("models")

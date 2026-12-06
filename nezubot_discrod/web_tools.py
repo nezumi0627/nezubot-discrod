@@ -22,6 +22,11 @@ MAX_TEXT = 8000
 # abandoned early and retried once instead of blocking the whole turn.
 SEARCH_TIMEOUT = 30
 SEARCH_ATTEMPT_TIMEOUT = 12
+# read_web_page gets a larger fetch budget than the 10s fetch_text
+# default: heavy commerce pages (a Rakuten item page measured ~12s
+# through the egress proxy, 2026-11-29) otherwise time out every time,
+# and the model can never read the body it was asked to verify.
+PAGE_FETCH_TIMEOUT = 30
 # Identical searches repeat constantly ("調べてみて" follow-ups, the same
 # question asked twice); a short cache turns the repeat into a local hit.
 SEARCH_CACHE_TTL = 120
@@ -819,7 +824,9 @@ class WebTools:
                 self._cache_put(name, args, result)
             return result
         if name == "read_web_page":
-            url, media, text = await self.fetch(args["url"])
+            url, media, text = await self.fetch(
+                args["url"], timeout=PAGE_FETCH_TIMEOUT
+            )
             if media == "text/html":
                 text = readable(text)
             offset = args.get("offset", 0)
